@@ -6,8 +6,9 @@
 
 """Export a Muse Glimmer target checkpoint to ExecuTorch.
 
-Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w, and MLX-affine inputs. Vision
-exports add ``vision_encoder`` and write ``pos_embed.bin``.
+Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w or NVFP4
+PTQ, and MLX-affine inputs. Vision exports add ``vision_encoder`` and write
+``pos_embed.bin``.
 
 ``--use-offgraph-kv-cache`` keeps the KV cache out of the program and exports
 the batching runtime's contract. On MLX that is the selected-logits decoder. On
@@ -21,7 +22,8 @@ and decode methods:
   linears traced through the smallest QuantizedGemmFamily bucket holding N.
 - ``forward_others``: T in [max N, ``--max-step-tokens``], dynamic.
 - ``sample`` / ``sample_argmax`` (extension/llm/batching/sampler.py), so logits
-  stay on the device; ``--logits`` returns them to the host instead.
+  stay on the device; ``sample`` applies top-k, then top-p over the top-k
+  distribution. ``--logits`` returns the logits to the host instead.
 
 Every sequence of a batch shares one pool of ``--max-cells`` per-token cells.
 The sizes stop at 64, the widest quantized GEMM bucket: above it the quantized
@@ -124,7 +126,7 @@ def _check_kv_cache_dtype(
         )
 
 
-def export_and_lower(
+def export_and_lower(  # noqa: C901
     model: MuseGlimmerModel,
     config: MuseGlimmerConfig,
     output_dir: str,
@@ -145,7 +147,18 @@ def export_and_lower(
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
     nvfp4_attn_act: str | None = None,
+    helion_attention: bool = False,
+    helion_q4_gemm: bool = False,
+    helion_capability: tuple[int, int] | None = None,
 ) -> None:
+    if helion_q4_gemm and not helion_attention:
+        raise ValueError(_HELION_Q4_GEMM_ERROR)
+    if helion_capability is not None and not helion_attention:
+        raise ValueError(_HELION_CAPABILITY_ERROR)
+    if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError("helion_attention requires the CUDA off-graph KV cache")
+    if helion_attention and kv_layout != "sequence":
+        raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
     _check_kv_cache_dtype(
@@ -165,6 +178,12 @@ def export_and_lower(
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
+    common.check_loaded_nvfp4_export(
+        model,
+        backend,
+        use_offgraph_kv_cache=use_offgraph_kv_cache,
+        vision=vision_model is not None,
+    )
     apply_nvfp4_attn_act(model, backend, nvfp4_attn_act)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
@@ -180,6 +199,9 @@ def export_and_lower(
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
             kv_cache_dtype=kv_cache_dtype,
+            helion_attention=helion_attention,
+            helion_q4_gemm=helion_q4_gemm,
+            helion_capability=helion_capability,
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
@@ -291,6 +313,10 @@ DEFAULT_FORWARD_SIZES = (1, 2, 4, 8, 16, 32, 64)
 # The device samplers' widest call: one row per resident session, and the cell
 # cache holds at most 64 sequences.
 MAX_SAMPLE_ROWS = 64
+# The device samplers trace, and so autotune, at 2 rows: the narrowest width a
+# dynamic size traces at (a size-1 example specializes), near what most decode
+# steps sample.
+SAMPLE_TUNE_ROWS = 2
 SAMPLE_METHOD = "sample"
 ARGMAX_METHOD = "sample_argmax"
 
@@ -307,6 +333,31 @@ def step_width_spec(method: str) -> bytes:
 
 # Image prompts reach the batching cache through this method.
 EMBEDDINGS_METHOD = "forward_from_embeddings"
+# forward_others with its prefill attention on Helion's SM120 BF16-KV attention
+# plan (--helion-attention); the CUDA worker runs it in place of forward_others
+# unless ET_CUDA_ENABLE_HELION_ATTENTION turns it off (0, false, off or no;
+# backends/cuda/batching/cuda_executor.h).
+HELION_ATTENTION_METHOD = "forward_others_helion"
+# The compute capability (major * 10 + minor) HELION_ATTENTION_METHOD's CuTe
+# kernels were compiled for: the CUDA worker runs that method only on a device
+# of that capability (backends/cuda/batching/cuda_executor.h).
+HELION_ATTENTION_CAPABILITY_METHOD = "get_helion_attention_capability"
+# The swap serves the sdpa_varlen calls the off-graph KV cache lowers attention
+# to in its sequence layout; a cell-layout program has none to swap.
+_HELION_Q4_GEMM_ERROR = (
+    "helion_q4_gemm swaps the q4_zpf16_a8 prefill GEMMs of the Helion prefill "
+    "method only: it needs helion_attention (--helion-q4-gemm implies "
+    "--helion-attention)"
+)
+_HELION_CAPABILITY_ERROR = (
+    "helion_capability names the GPU the Helion prefill method's kernels are for: "
+    "it needs helion_attention"
+)
+_HELION_ATTENTION_LAYOUT_ERROR = (
+    "helion_attention requires kv_layout='sequence' (--kv-layout sequence): the "
+    "Helion attention swap serves the sequence layout's attention, and a "
+    "cell-layout program's forward_others_helion would swap nothing"
+)
 
 
 def step_forward(
@@ -399,6 +450,9 @@ def cell_manifest(sequence_manifest: str, max_cells: int) -> str:
 
 def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     """The device samplers, over up to ``max_rows`` float32 logits rows."""
+    from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+        TOP_K_THEN_TOP_P,
+    )
     from executorch.extension.llm.batching.sampler import (
         BatchArgmax,
         BatchSampler,
@@ -407,12 +461,13 @@ def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     from torch.export import Dim, export
 
     rows = Dim("sample_rows", min=1, max=max_rows)
-    logits = torch.zeros(max_rows, vocab_size)
-    params = torch.zeros(max_rows, NUM_PARAMS)
-    keys = torch.zeros(max_rows, 2, dtype=torch.long)
+    tune_rows = min(SAMPLE_TUNE_ROWS, max_rows)
+    logits = torch.zeros(tune_rows, vocab_size)
+    params = torch.zeros(tune_rows, NUM_PARAMS)
+    keys = torch.zeros(tune_rows, 2, dtype=torch.long)
     return {
         SAMPLE_METHOD: export(
-            BatchSampler(),
+            BatchSampler(top_k_then_top_p=TOP_K_THEN_TOP_P),
             (logits, params, keys),
             dynamic_shapes=({0: rows}, {0: rows}, {0: rows}),
             strict=True,
@@ -467,6 +522,9 @@ def export_cuda_batching(  # noqa: C901
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
+    helion_attention: bool = False,
+    helion_q4_gemm: bool = False,
+    helion_capability: tuple[int, int] | None = None,
 ):
     """Exports the forward methods and writes the artifact.
 
@@ -475,9 +533,26 @@ def export_cuda_batching(  # noqa: C901
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
     ``kv_cache_dtype="q4_gs32_zpf16"`` stores the full-attention layers' K/V as
     q4_gs32_zpf16 rows (the sliding-window layers keep BF16), in the sequence
-    layout only; a DFlash draft keeps its own BF16 cache. ``kv_cache_dtype="nvfp4"``
-    stores them as NVFP4 rows (``nvfp4_kv.py``; the sliding-window layers keep
-    BF16), in the sequence layout only.
+    layout only. ``kv_cache_dtype="nvfp4"`` stores them as NVFP4 rows
+    (``nvfp4_kv.py``; the sliding-window layers keep BF16), in the sequence
+    layout only. Either applies to the target: a DFlash draft keeps its own
+    BF16 cache.
+
+    ``helion_attention`` also exports ``HELION_ATTENTION_METHOD``,
+    ``forward_others`` with the CUDA backend's attention swap on (ON,
+    strict: an SM120 export GPU and a Helion with the plan), and keeps the swap
+    off on every other method; the worker picks one of the two at run time.
+    ``helion_q4_gemm`` (with ``helion_attention``) also swaps that method's
+    q4_zpf16_a8 prefill GEMMs for Helion's kernels (``q4_zpf16_a8_swap``), and
+    only that method's: ``forward_others`` keeps the Triton ops, so the run-time
+    capability check covers both swaps. ``helion_capability`` (major, minor)
+    records that capability as the method's and turns its swaps on only on an
+    export GPU of it: exported elsewhere the method compiles the default kernels,
+    and the worker, on that GPU, runs ``forward_others``. Exports of one model on
+    two GPUs with the same ``helion_capability`` are one program, which
+    ``backends/cuda/merge_ptes.py`` merges into one .pte with each GPU's
+    libraries: Helion's kernels on a GPU of that capability, the default ones on
+    the other.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -494,6 +569,9 @@ def export_cuda_batching(  # noqa: C901
         offgraph_kv_layer_dtypes,
         OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
         parse_offgraph_kv_manifest,
+    )
+    from executorch.examples.models.muse_glimmer.model.vision_tower import (
+        MuseGlimmerVisionEncoder,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
@@ -522,6 +600,26 @@ def export_cuda_batching(  # noqa: C901
     if kv_layout not in KV_LAYOUTS:
         raise ValueError(f"kv_layout must be one of {KV_LAYOUTS}, got {kv_layout!r}")
     sequence_layout = kv_layout == "sequence"
+    if helion_attention and not sequence_layout:
+        raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
+    if helion_q4_gemm and not helion_attention:
+        raise ValueError(_HELION_Q4_GEMM_ERROR)
+    if helion_capability is not None and not helion_attention:
+        raise ValueError(_HELION_CAPABILITY_ERROR)
+    # The Helion method's swaps: on, unless helion_capability names another GPU
+    # than the export GPU.
+    helion_swaps = helion_attention
+    if helion_capability is not None:
+        from executorch.backends.cuda.helion import helion_attention_swap
+
+        export_gpu = helion_attention_swap.plan_capability()
+        helion_swaps = export_gpu == tuple(helion_capability)
+        if not helion_swaps:
+            print(
+                f"{HELION_ATTENTION_METHOD}: the default kernels (Helion's are for "
+                f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
+                f"the export GPU's plan capability is {export_gpu})"
+            )
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
     if kv_cache_dtype not in common.KV_CACHE_DTYPES:
@@ -544,17 +642,25 @@ def export_cuda_batching(  # noqa: C901
                 "NVFP4 off-graph KV is implemented only for kv_layout='sequence' "
                 f"(batched-sequence), not {kv_layout!r}"
             )
-        if dflash_draft is not None:
-            raise ValueError("the NVFP4 off-graph KV cache does not support DFlash")
         from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
             check_nvfp4_kv_cache_supported,
         )
 
         check_nvfp4_kv_cache_supported(model)
+        common.check_nvfp4_kv_columns(model)
         layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
+    if has_vision and isinstance(vision_model, MuseGlimmerVisionEncoder):
+        # The loaded weight, which assign_state_dict does not check against
+        # the Linear's declared out_features.
+        width = vision_model.vision_proj.weight.shape[0]
+        if width != config.dim:
+            raise ValueError(
+                f"the vision projection outputs {width} features, but the "
+                f"decoder's dim is {config.dim}"
+            )
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -654,16 +760,19 @@ def export_cuda_batching(  # noqa: C901
             f"Exporting forward_others (T in [{max(widest_static, _CUDA_MIN_PREFILL_CHUNK)}, "
             f"{max_step_tokens}])..."
         )
-        programs["forward_others"] = export(
-            model,
-            (
-                torch.zeros((1, max_step_tokens), dtype=torch.long),
-                torch.arange(max_step_tokens, dtype=torch.long),
-                torch.zeros(example_rows, dtype=torch.long),
-            ),
-            dynamic_shapes=({1: width}, {0: width}, {0: rows}),
-            strict=True,
-        )
+        for name in ["forward_others"] + (
+            [HELION_ATTENTION_METHOD] if helion_attention else []
+        ):
+            programs[name] = export(
+                model,
+                (
+                    torch.zeros((1, max_step_tokens), dtype=torch.long),
+                    torch.arange(max_step_tokens, dtype=torch.long),
+                    torch.zeros(example_rows, dtype=torch.long),
+                ),
+                dynamic_shapes=({1: width}, {0: width}, {0: rows}),
+                strict=True,
+            )
     if has_vision:
         embeddings_width = Dim(
             "embeddings_width", min=_CUDA_MIN_PREFILL_CHUNK, max=max_step_tokens
@@ -759,6 +868,27 @@ def export_cuda_batching(  # noqa: C901
                     b"muse_glimmer_draft" if is_draft else b"muse_glimmer_target",
                 )
             )
+        if helion_attention:
+            from executorch.backends.cuda.helion import helion_attention_swap
+
+            on = name == HELION_ATTENTION_METHOD and helion_swaps
+            specs += [
+                CompileSpec(
+                    helion_attention_swap.COMPILE_SPEC_KEY, b"ON" if on else b"OFF"
+                ),
+                CompileSpec(
+                    helion_attention_swap.STRICT_COMPILE_SPEC_KEY,
+                    b"ON" if on else b"OFF",
+                ),
+            ]
+            if helion_q4_gemm:
+                from executorch.backends.cuda.helion import q4_zpf16_a8_swap
+
+                specs.append(
+                    CompileSpec(
+                        q4_zpf16_a8_swap.COMPILE_SPEC_KEY, b"ON" if on else b"OFF"
+                    )
+                )
         return CudaPartitioner(specs)
 
     constant_methods = _solo_constant_methods(
@@ -779,6 +909,19 @@ def export_cuda_batching(  # noqa: C901
     )
     constant_methods["get_min_prefill_chunk"] = _CUDA_MIN_PREFILL_CHUNK
     constant_methods["use_sampling"] = False
+    if helion_attention:
+        from executorch.backends.cuda.helion import helion_attention_swap
+
+        # (an export GPU the plan does not run on fails in the strict swap)
+        capability = (
+            tuple(helion_capability)
+            if helion_capability is not None
+            else helion_attention_swap.plan_capability()
+        )
+        if capability is not None:
+            constant_methods[HELION_ATTENTION_CAPABILITY_METHOD] = (
+                capability[0] * 10 + capability[1]
+            )
     if sequence_layout:
         constant_methods[MAX_KV_SEQS_METHOD] = max_kv_seqs
     else:
@@ -1225,19 +1368,25 @@ def _export_mlx(
 def add_nvfp4_attn_act_argument(parser) -> None:
     parser.add_argument(
         "--nvfp4-attn-act",
-        choices=("bf16", "mxfp8"),
+        choices=("bf16", "mxfp8", "mxfp8_prefill"),
         default=None,
         help="CUDA: activation dtype of the NVFP4 attention projections (qko/qkv "
         "or q/k/og, v, o). bf16 (default) runs them weight-only on the exact "
         "NVFP4 weights; mxfp8 quantizes their activations to MXFP8 and "
         "runs the block-scaled MXFP8 MMA on NVFP4 weight tiles requantized to "
-        "MXFP8 at every M (emulated on that grid without native MX). The FFN "
-        "always runs NVFP4 activations and the LM head BF16 activations. "
+        "MXFP8 at every M; "
+        "mxfp8_prefill runs bf16 in methods whose M is bounded by 64 at "
+        "export (decode, forward_N with N <= 64, DFlash verify) and mxfp8 in "
+        "all others (prefill, forward_N with N > 64, forward_others unless "
+        "--max-step-tokens <= 64; a mixed prefill + decode step through "
+        "forward_others then runs MXFP8 for every row). The FFN always runs "
+        "NVFP4 activations and the "
+        "LM head BF16 activations. "
         "Checkpoints without NVFP4 attention projections ignore the default; "
-        "an explicit value requires them. mxfp8 needs native MXFP8 tensor "
-        "cores (SM120) on the export GPU: on any other GPU, or without one, "
-        "the export fails before tracing instead of building the exact but "
-        "3-4x slower emulation.",
+        "an explicit value requires them. mxfp8 and mxfp8_prefill need native "
+        "MXFP8 tensor cores (SM120) on the export GPU: on any other GPU, or "
+        "without one, the export fails before tracing instead of building the "
+        "exact but 3-4x slower emulation.",
     )
 
 
@@ -1245,13 +1394,14 @@ def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     """Why the export GPU cannot take ``nvfp4_attn_act``, or None. MXFP8
     attention activations need the native MXFP8 MMA (SM120); elsewhere the
     dispatch's capability check picks the exact but 3-4x slower emulation."""
-    if nvfp4_attn_act != "mxfp8":
+    if nvfp4_attn_act not in ("mxfp8", "mxfp8_prefill"):
         return None
-    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-        _has_native_fp4_conversion,
-    )
-
-    if _has_native_fp4_conversion():
+    # The NVFP4 kernels' native-FP4 test, without importing them (and Triton).
+    if (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] >= 12
+    ):
         return None
     needs = (
         f"--nvfp4-attn-act {nvfp4_attn_act} needs native MXFP8 tensor cores "
@@ -1293,15 +1443,42 @@ def apply_nvfp4_attn_act(model, backend: str, nvfp4_attn_act: str | None) -> Non
     )
 
 
+def check_nvfp4_attn_act(backend: str, nvfp4_attn_act: str | None) -> None:
+    """Refuse an explicit ``nvfp4_attn_act`` before any checkpoint is read: an
+    unknown value, a backend other than CUDA, or MXFP8 off SM120
+    (``_nvfp4_attn_act_gpu_error``). Whether the target has NVFP4 attention
+    projections is checked once it is loaded (``apply_nvfp4_attn_act``)."""
+    if nvfp4_attn_act is None:
+        return
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+        ATTN_ACT_DTYPES,
+    )
+
+    if nvfp4_attn_act not in ATTN_ACT_DTYPES:
+        raise ValueError(
+            f"--nvfp4-attn-act must be one of {ATTN_ACT_DTYPES}, "
+            f"got {nvfp4_attn_act!r}."
+        )
+    if backend != "cuda":
+        raise ValueError("--nvfp4-attn-act requires --backend cuda.")
+    error = _nvfp4_attn_act_gpu_error(nvfp4_attn_act)
+    if error:
+        raise RuntimeError(error)
+
+
+def validate_nvfp4_attn_act_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    try:
+        check_nvfp4_attn_act(args.backend, args.nvfp4_attn_act)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
+
+
 def _validate_nvfp4_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
-    if args.backend == "cuda":
-        error = _nvfp4_attn_act_gpu_error(args.nvfp4_attn_act)
-        if error:
-            parser.error(error)
-    if args.nvfp4_attn_act is not None and args.backend != "cuda":
-        parser.error("--nvfp4-attn-act requires --backend cuda.")
+    validate_nvfp4_attn_act_args(parser, args)
     if args.kv_cache_dtype == "nvfp4" and (args.backend != "cuda" or args.turboquant):
         parser.error("--kv-cache-dtype nvfp4 requires CUDA without --turboquant.")
     if (
@@ -1354,8 +1531,8 @@ def main() -> None:
         help="8da4w or NVFP4 directory as written by _quantize_ptq.py (model.pt "
         "and params.json). Requires BF16 activations. 8da4w requires "
         "--use-offgraph-kv-cache; NVFP4 requires --backend cuda, takes the "
-        "in-graph or the off-graph KV cache and exports the text decoder only "
-        "(no --mmproj).",
+        "in-graph or the off-graph KV cache, and --mmproj needs the off-graph "
+        "cache.",
     )
     src.add_argument(
         "--gguf",
@@ -1437,6 +1614,31 @@ def main() -> None:
     )
     add_kv_layout_arguments(parser)
     parser.add_argument(
+        "--helion-attention",
+        action="store_true",
+        help="CUDA with --use-offgraph-kv-cache: also export "
+        f"{HELION_ATTENTION_METHOD}, forward_others with its prefill attention on "
+        "Helion's SM120 BF16-KV attention plan (an SM120 export GPU and Helion; "
+        "--kv-layout sequence); the CUDA worker runs it unless "
+        "ET_CUDA_ENABLE_HELION_ATTENTION is 0, false, off or no",
+    )
+    parser.add_argument(
+        "--helion-q4-gemm",
+        action="store_true",
+        help="With a TorchAO 8da4w checkpoint: also run the Helion prefill "
+        f"method's ({HELION_ATTENTION_METHOD}'s) int4 x int8 prefill GEMMs on "
+        "Helion's CuTe kernels, for the export GPU (SM120 or SM89); implies "
+        "--helion-attention. forward_others keeps the Triton kernels.",
+    )
+    parser.add_argument(
+        "--helion-capability",
+        type=lambda value: tuple(int(part) for part in value.split(".")),
+        help="With --helion-attention: the compute capability (MAJOR.MINOR, such as "
+        f"8.9) {HELION_ATTENTION_METHOD}'s Helion kernels are for. On an export GPU "
+        "of another capability the method compiles the default kernels, so exports "
+        "on two GPUs merge into one .pte (backends/cuda/merge_ptes.py).",
+    )
+    parser.add_argument(
         "--kv-cache-dtype",
         choices=common.KV_CACHE_DTYPES,
         default="bf16",
@@ -1456,8 +1658,8 @@ def main() -> None:
         "--activation-dtype",
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
-        help="Activation compute dtype. TorchAO 8da4w requires bfloat16. Other MLX "
-        "inputs default to float16; CUDA uses bfloat16.",
+        help="Activation compute dtype. TorchAO 8da4w and NVFP4 require bfloat16. "
+        "Other MLX inputs default to float16; CUDA uses bfloat16.",
     )
     parser.add_argument(
         "--max-prefill-chunk",
@@ -1611,6 +1813,9 @@ def main() -> None:
         max_kv_seqs=args.max_kv_seqs,
         kv_cache_dtype=args.kv_cache_dtype,
         nvfp4_attn_act=args.nvfp4_attn_act,
+        helion_attention=args.helion_attention or args.helion_q4_gemm,
+        helion_q4_gemm=args.helion_q4_gemm,
+        helion_capability=args.helion_capability,
     )
 
 
